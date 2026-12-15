@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="266" height="64" viewBox="0 0 266 64" role="img" aria-label="Get started: install PDF Builder Pro in Chrome">
+<defs><linearGradient id="g" x1="0" x2="1" y1="0" y2="1"><stop offset="0" stop-color="#58a6ff"/><stop offset="1" stop-color="#3584e4"/></linearGradient></defs>
+<style>.a{animation:d 1.8s ease-in-out infinite}@keyframes d{0%,100%{transform:translateX(-1.5px)}50%{transform:translateX(2px)}}@media (prefers-reduced-motion:reduce){.a{animation:none}}text{font-family:'Product Sans','Google Sans',Roboto,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif;fill:#fff}</style>
+<rect x="1" y="1" width="264" height="62" rx="9" fill="#000" stroke="#a6a6a6" stroke-width="1.2"/>
+<rect x="14" y="14" width="36" height="36" rx="8" fill="url(#g)"/>
+<path class="a" d="M22 25l7 7-7 7" fill="none" stroke="#000" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M32 40h10" stroke="#000" stroke-width="3.2" stroke-linecap="round"/>
+<text x="64" y="24" font-size="11.500" letter-spacing=".6">INSTALL IN</text>
+<text x="63" y="47" font-size="23" font-weight="500" textLength="108" lengthAdjust="spacingAndGlyphs">Chrome</text>
+<g transform="translate(214 14)"><rect x="2" y="0" width="30" height="36" rx="3" fill="#fff"/><path d="M8 10h18M8 17h14M8 24h18M8 31h10" stroke="#e5534b" stroke-width="2.2" stroke-linecap="round"/></g>
+</svg>
