@@ -1,157 +1,174 @@
 // popup.js
-import { scanPageContent } from './scanner.js';
-import { generateDOC } from './doc-generator.js';
-import { generatePDFAsync } from './pdf-generator.js';
+import { probePage, scanPageContent } from './scanner.js';
+import { generatePDF } from './pdf-generator.js';
+import { generateDOCX } from './docx-generator.js';
+import { cleanTitle, safeFilename } from './blocks.js';
+import { drawSheet } from './sheet-preview.js';
 
-chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-    if (request.action === "captureVisibleTab") {
-        chrome.tabs.captureVisibleTab(null, { format: "png" }, (dataUrl) => {
-            if (chrome.runtime.lastError) sendResponse({ error: chrome.runtime.lastError.message });
-            else sendResponse({ dataUrl: dataUrl });
-        });
-        return true; 
+const $ = (id) => document.getElementById(id);
+const radio = (name) => document.querySelector(`input[name="${name}"]:checked`).value;
+const setRadio = (name, value) => { const el = document.querySelector(`input[name="${name}"][value="${value}"]`); if (el) el.checked = true; };
+
+const CHECKS = ['fixMath', 'includeCode', 'includeImages', 'speakerLabels', 'cleanMode', 'tableAsImage', 'showPageNumbers']; // selectionOnly is never remembered
+const PAPERS = { a4: ['A4', 21, 29.7], letter: ['Letter', 21.6, 27.9], legal: ['Legal', 21.6, 35.6] };
+const MARGINS = { top: 'marginTop', bottom: 'marginBottom', left: 'marginLeft', right: 'marginRight' };
+
+let tab = null, found = {}, busy = false;
+
+/** The number in a field, kept inside the field's own limits. 0 is a valid answer. */
+function number(id) {
+    const el = $(id), value = parseFloat(el.value);
+    return Number.isFinite(value) ? Math.min(+el.max, Math.max(+el.min, value)) : parseFloat(el.defaultValue);
+}
+
+function readConfig() {
+    const config = {
+        exportFormat: radio('exportFormat'), columnCount: +radio('columnCount'), orientation: radio('orientation'),
+        paperSize: $('paperSize').value, fontStyle: $('fontStyle').value, fontMode: $('fontMode').value,
+        fontSize: number('fontSize'), fontScale: number('fontScale'), lineHeightMultiplier: number('lineHeight'),
+        bgColor: $('bgColor').value, textColor: $('textColor').value, margins: {}
+    };
+    for (const id of CHECKS) config[id] = $(id).checked;
+    for (const side in MARGINS) config.margins[side] = number(MARGINS[side]);
+    return config;
+}
+
+function applyConfig(s) {
+    if (s.exportFormat) setRadio('exportFormat', s.exportFormat === 'pdf' ? 'pdf' : 'docx'); // version 2 saved "doc"
+    if (s.columnCount) setRadio('columnCount', s.columnCount);
+    if (s.orientation) setRadio('orientation', s.orientation);
+    const values = { paperSize: s.paperSize, fontStyle: s.fontStyle, fontMode: s.fontMode, fontSize: s.fontSize, fontScale: s.fontScale, lineHeight: s.lineHeightMultiplier, bgColor: s.bgColor, textColor: s.textColor };
+    for (const side in MARGINS) values[MARGINS[side]] = s.margins?.[side];
+    for (const id in values) if (values[id] !== undefined && values[id] !== null) $(id).value = values[id];
+    for (const id of CHECKS) if (typeof s[id] === 'boolean') $(id).checked = s[id];
+}
+
+function refresh() {
+    const config = readConfig();
+    const fromPage = config.fontMode === 'original' || config.fontMode === 'relative';
+    $('row-fontSize').hidden = fromPage;
+    $('row-fontScale').hidden = config.fontMode !== 'relative';
+    $('extension').textContent = '.' + config.exportFormat;
+    if (!busy) $('convertLabel').textContent = config.exportFormat === 'pdf' ? 'Download PDF' : 'Download Word file';
+    let [name, w, h] = PAPERS[config.paperSize];
+    if (config.orientation === 'l') [w, h] = [h, w];
+    $('measure').textContent = `${name}, ${w} × ${h} cm`;
+    drawSheet($('sheet'), config, found, w, h);
+}
+
+function status(text, kind = '') { $('status').textContent = text; $('status').className = kind; }
+function progress(share) { $('progress-bar').style.transform = `scaleX(${share})`; }
+
+function showCounts() {
+    for (const out of document.querySelectorAll('[data-count]')) {
+        const key = out.dataset.count, n = found[key];
+        if (n === undefined) continue;
+        out.textContent = key === 'chat' ? (n ? 'chat' : '') : key === 'selectedWords' ? n || '' : n || 'none';
+        out.closest('.option').classList.toggle('none', !n);
+    }
+    $('selectionOnly').disabled = found.selectedWords === 0;
+    $('selectionOnly').closest('.option').title = found.selectedWords ? `Saves only the ${found.selectedWords} selected words` : 'Select some text on the page first';
+}
+
+const blockedPage = (message) => /cannot access|cannot be scripted|gallery|chrome:\/\/|extensions?:\/\/|showing error page|manifest must request/i.test(message)
+    ? 'Chrome does not let extensions read this page. Try it on a normal web page.' : message;
+
+// ------------------------------------------------------------- opening the popup
+async function start() {
+    const { pdfSettings } = await chrome.storage.local.get('pdfSettings');
+    if (pdfSettings) applyConfig(pdfSettings);
+    refresh();
+    [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    $('filename').placeholder = safeFilename(cleanTitle(tab?.title)) || 'document';
+    try {
+        const [{ result }] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: probePage });
+        found = result || {};
+        showCounts();
+        refresh();
+    } catch (e) { status(blockedPage(e.message), 'error'); $('convertBtn').disabled = true; $('convertBtn').style.cursor = 'not-allowed'; }
+}
+
+$('form').addEventListener('input', () => {
+    refresh();
+    chrome.storage.local.set({ pdfSettings: readConfig() });
+});
+$('reset').addEventListener('click', () => {
+    const name = $('filename').value;
+    $('form').reset();
+    $('filename').value = name;
+    refresh();
+    chrome.storage.local.remove('pdfSettings');
+});
+
+// ------------------------------------------------------- answering the page script
+const pictures = new Map();
+
+async function capture() {
+    for (let attempt = 0; ; attempt++) {
+        try { return { dataUrl: await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' }) }; }
+        catch (e) {
+            if (attempt >= 6 || !/quota|MAX_CAPTURE/i.test(e.message)) return { error: e.message };
+            await new Promise(r => setTimeout(r, 550)); // Chrome allows two screenshots a second
+        }
+    }
+}
+chrome.runtime.onMessage.addListener((message, sender, reply) => {
+    if (!tab || sender.tab?.id !== tab.id) return;
+    if (message.action === 'capture') { capture().then(reply); return true; }
+    if (message.action === 'image') { pictures.set(message.id, message.src); reply(true); }
+    if (message.action === 'progress' && message.total) { progress(0.05 + 0.55 * message.done / message.total); reply(true); }
+});
+
+// ------------------------------------------------------------------- converting
+function save(blob, name) {
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = name;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+}
+
+async function convert() {
+    const config = readConfig();
+    config.selectionOnly = $('selectionOnly').checked;
+    pictures.clear();
+    progress(0.03);
+    $('convertLabel').textContent = 'Reading the page…';
+    status('Keep this window open until the file is saved.');
+
+    const [{ result }] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: scanPageContent, args: [config] });
+    if (!result) throw new Error('The page could not be read. Reload it and try again.');
+    if (result.error === 'no-selection') throw new Error('Nothing is selected. Select some text on the page first.');
+    if (!result.blocks.length) throw new Error(config.cleanMode ? 'Nothing to save was found. Try again with "Clean mode" off.' : 'This page has no text to save.');
+
+    config.title = cleanTitle(tab.title) || result.firstPrompt || result.heading;
+    config.filename = safeFilename($('filename').value) || safeFilename(config.title) || 'document';
+    const pdf = config.exportFormat === 'pdf';
+    $('convertLabel').textContent = pdf ? 'Laying out pages…' : 'Writing the Word file…';
+    const build = pdf ? generatePDF : generateDOCX;
+    const { blob, pages } = await build(result.blocks, pictures, config, (p) => progress(0.6 + 0.4 * p));
+    save(blob, `${config.filename}.${config.exportFormat}`);
+
+    const lost = result.missing ? ` ${result.missing} picture${result.missing === 1 ? '' : 's'} could not be read.` : '';
+    status((pages ? `Saved, ${pages} page${pages === 1 ? '' : 's'}.` : 'Saved.') + lost, 'done');
+}
+
+$('form').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    if (busy) return;
+    busy = true;
+    $('convertBtn').disabled = true;
+    try { await convert(); }
+    catch (e) { console.error(e); status(blockedPage(e.message), 'error'); }
+    finally {
+        busy = false;
+        pictures.clear();
+        $('convertBtn').disabled = false;
+        progress(0);
+        refresh();
     }
 });
 
-document.addEventListener('DOMContentLoaded', () => {
-    const fontModeSelect = document.getElementById("fontMode");
-    const rowFontSize = document.getElementById("row-fontSize");
-    const rowFontScale = document.getElementById("row-fontScale");
-
-    function updateUI() {
-        const mode = fontModeSelect.value;
-        if (mode === 'uniform') {
-            rowFontSize.classList.remove('hidden');
-            rowFontScale.classList.add('hidden');
-        } else if (mode === 'original') {
-            rowFontSize.classList.add('hidden');
-            rowFontScale.classList.add('hidden');
-        } else if (mode === 'relative') {
-            rowFontSize.classList.add('hidden');
-            rowFontScale.classList.remove('hidden');
-        }
-    }
-    fontModeSelect.addEventListener('change', updateUI);
-
-    chrome.storage.local.get(['pdfSettings'], (result) => {
-        if (result.pdfSettings) {
-            const s = result.pdfSettings;
-            if(s.exportFormat) document.getElementById("exportFormat").value = s.exportFormat; 
-            if(s.fontSize) document.getElementById("fontSize").value = s.fontSize;
-            if(s.lineHeightMultiplier) document.getElementById("lineHeight").value = s.lineHeightMultiplier; 
-            if(s.paperSize) document.getElementById("paperSize").value = s.paperSize;
-            if(s.columnCount) document.getElementById("columnCount").value = s.columnCount;
-            if(s.margins) {
-                document.getElementById("marginTop").value = s.margins.top;
-                document.getElementById("marginBottom").value = s.margins.bottom;
-                document.getElementById("marginLeft").value = s.margins.left;
-                document.getElementById("marginRight").value = s.margins.right;
-            }
-            if(s.orientation) {
-                const radio = document.querySelector(`input[name="orientation"][value="${s.orientation}"]`);
-                if(radio) radio.checked = true;
-            }
-            document.getElementById("showPageNumbers").checked = s.showPageNumbers !== false;
-            document.getElementById("cleanMode").checked = s.cleanMode !== false;
-            document.getElementById("includeCode").checked = s.includeCode !== false;
-            document.getElementById("fixMath").checked = s.fixMath !== false; 
-            document.getElementById("tableAsImage").checked = s.tableAsImage === true;
-            
-            // NEW: Restore Include Images setting
-            document.getElementById("includeImages").checked = s.includeImages !== false; 
-
-            if(s.fontMode) { fontModeSelect.value = s.fontMode; updateUI(); }
-            if(s.fontScale) document.getElementById("fontScale").value = s.fontScale;
-            if(s.fontStyle) document.getElementById("fontStyle").value = s.fontStyle;
-            if(s.bgColor) document.getElementById("bgColor").value = s.bgColor;
-            if(s.textColor) document.getElementById("textColor").value = s.textColor;
-        }
-    });
-});
-
-document.getElementById("convertBtn").addEventListener("click", async () => {
-  const statusDiv = document.getElementById("status");
-  const progressBar = document.getElementById("progress-bar");
-  const progressContainer = document.getElementById("progress-container");
-
-  const config = {
-    filename: document.getElementById("filename").value.trim() || "document",
-    selectionOnly: document.getElementById("selectionOnly").checked,
-    cleanMode: document.getElementById("cleanMode").checked,
-    includeCode: document.getElementById("includeCode").checked,
-    fixMath: document.getElementById("fixMath").checked, 
-    tableAsImage: document.getElementById("tableAsImage").checked, 
-    
-    // NEW: Pass this to scanner
-    includeImages: document.getElementById("includeImages").checked,
-
-    exportFormat: document.getElementById("exportFormat").value, 
-    fontStyle: document.getElementById("fontStyle").value,
-    bgColor: document.getElementById("bgColor").value,
-    textColor: document.getElementById("textColor").value,
-    fontMode: document.getElementById("fontMode").value,
-    fontScale: parseInt(document.getElementById("fontScale").value) || 0,
-    fontSize: parseInt(document.getElementById("fontSize").value) || 12,
-    lineHeightMultiplier: parseFloat(document.getElementById("lineHeight").value) || 1.0,
-    columnCount: parseInt(document.getElementById("columnCount").value) || 1, 
-    showPageNumbers: document.getElementById("showPageNumbers").checked,
-    orientation: document.querySelector('input[name="orientation"]:checked').value,
-    paperSize: document.getElementById("paperSize").value,
-    margins: {
-      top: parseFloat(document.getElementById("marginTop").value) || 1,
-      bottom: parseFloat(document.getElementById("marginBottom").value) || 1,
-      left: parseFloat(document.getElementById("marginLeft").value) || 1,
-      right: parseFloat(document.getElementById("marginRight").value) || 1
-    }
-  };
-
-  chrome.storage.local.set({ pdfSettings: config });
-
-  statusDiv.textContent = "Scanning page content...";
-  progressContainer.style.display = "block";
-  progressBar.style.width = "10%";
-
-  try {
-    let [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-
-    if (tab.url.startsWith("chrome://")) {
-      statusDiv.textContent = "Error: Cannot run on browser pages.";
-      progressBar.style.width = "0%";
-      return;
-    }
-
-    chrome.scripting.executeScript({
-      target: { tabId: tab.id },
-      function: scanPageContent,
-      // NEW: Added config.includeImages to the end
-      args: [config.selectionOnly, config.cleanMode, config.includeCode, config.fixMath, config.textColor, config.tableAsImage, config.includeImages]
-    }, (results) => {
-      if (chrome.runtime.lastError) {
-        statusDiv.textContent = "Error: " + chrome.runtime.lastError.message;
-        return;
-      }
-
-      if (results && results[0] && results[0].result) {
-        const contentSegments = results[0].result;
-        if (contentSegments.length === 0) {
-            statusDiv.textContent = "No content found.";
-            progressBar.style.width = "0%";
-            return;
-        }
-
-        statusDiv.textContent = `Processing ${contentSegments.length} segments...`;
-        progressBar.style.width = "30%";
-        
-        if (config.exportFormat === 'doc') {
-             setTimeout(() => generateDOC(contentSegments, config, statusDiv, progressBar), 100);
-        } else {
-             setTimeout(() => generatePDFAsync(contentSegments, config, statusDiv, progressBar), 100);
-        }
-      } else {
-        statusDiv.textContent = "Error: Could not read page content.";
-      }
-    });
-  } catch (err) {
-    statusDiv.textContent = "Error: " + err.message;
-  }
-});
+start();
